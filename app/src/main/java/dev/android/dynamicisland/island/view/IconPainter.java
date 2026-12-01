@@ -1,0 +1,389 @@
+package dev.android.dynamicisland.island.view;
+
+import static dev.android.dynamicisland.island.view.IslandView.clamp01;
+
+import android.graphics.Canvas;
+import android.graphics.ColorMatrix;
+import android.graphics.ColorMatrixColorFilter;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RectF;
+import android.graphics.drawable.Drawable;
+import android.os.SystemClock;
+import dev.android.dynamicisland.island.graphics.Colors;
+import dev.android.dynamicisland.island.graphics.Glyphs;
+import dev.android.dynamicisland.island.model.IslandItem;
+import dev.android.dynamicisland.settings.ModuleSettings;
+
+/**
+ * The small pieces the pill, the bubble and the cards share: the leading icon, the trailing text / ring /
+ * waveform, progress rings and the segmented progress bar.
+ */
+final class IconPainter {
+    private static final ColorMatrixColorFilter GRAYSCALE = grayscale();
+
+    private final Metrics m;
+    private final Paints paints;
+    private final Waveform waveform;
+    private final RecordingWaveform recordingWaveform;
+    private final dev.android.dynamicisland.island.graphics.BatteryGauge batteryGauge = new dev.android.dynamicisland.island.graphics.BatteryGauge();
+    private final DigitClock clock;
+    private final Paint.FontMetrics trailMetrics = new Paint.FontMetrics();
+    private IslandItem compactKeyItem;
+    private String compactKey;
+    private final MediaFxCache mediaFx;
+    /** Scratch objects owned by the view; the card bodies share them. */
+    private final RectF scratch;
+    private final Path barClip;
+    private final Path imageClip = new Path();
+    private int turn;
+    static final float MIN_TURNED_TEXT_SCALE = .6f;
+
+    IconPainter(Metrics m, Paints paints, Waveform waveform, RecordingWaveform recordingWaveform, DigitClock clock, MediaFxCache mediaFx, RectF scratch, Path barClip) {
+        this.m = m;
+        this.paints = paints;
+        this.waveform = waveform;
+        this.recordingWaveform = recordingWaveform;
+        this.clock = clock;
+        this.mediaFx = mediaFx;
+        this.scratch = scratch;
+        this.barClip = barClip;
+    }
+
+    private static ColorMatrixColorFilter grayscale() {
+        ColorMatrix matrix = new ColorMatrix();
+        matrix.setSaturation(0.0f);
+        return new ColorMatrixColorFilter(matrix);
+    }
+
+    void setTurn(int degrees) { turn = degrees; }
+
+    private float turnedRoom() { return m.pillH * .8f; }
+
+    /** Leading icon of the compact pill: monochrome unless the icon is artwork. */
+    void drawLeadingMono(Canvas c, IslandItem item, float left, float midY, float size, float alpha) {
+        if (turn != 0) {
+            int save = c.save();
+            c.rotate(turn, left + size / 2.0f, midY);
+            try {
+                drawLeadingMonoUpright(c, item, left, midY, size, alpha);
+            } finally {
+                c.restoreToCount(save);
+            }
+            return;
+        }
+        drawLeadingMonoUpright(c, item, left, midY, size, alpha);
+    }
+
+    private void drawLeadingMonoUpright(Canvas c, IslandItem item, float left, float midY, float size, float alpha) {
+        if (ModuleSettings.iMode() && (item.isTimedClock() || item.pulsingDot && item.kind == IslandItem.Kind.RECORDING)) {
+            boolean clockItem = item.isTimedClock();
+            int glyph = clockItem ? (item.stopwatch || item.chronoMillis ? Glyphs.STOPWATCH : Glyphs.TIMER) : Glyphs.RECORD;
+            paints.fill.setColor(Colors.withAlpha(clockItem ? Colors.CLOCK_AMBER : Colors.RECORD_RED, alpha));
+            if (clockItem) {
+                float angle = ModuleSettings.stillIcons() ? 0 : TimeFormat.handDegrees(item);
+                Glyphs.drawClock(c, glyph, left + size / 2f, midY, size, paints.fill, angle);
+            } else {
+                Glyphs.draw(c, glyph, left + size / 2f, midY, size, paints.fill);
+            }
+            return;
+        }
+        if (item.eventLayout == IslandItem.EventLayout.BATTERY && item.batteryPercent >= 0) {
+            // held by protection or bypassed, the battery reports "not charging": the state still has its glyph
+            boolean state = item.batteryCharging || item.batteryMode != 0;
+            int centre = state && !ModuleSettings.hideBatteryIcon()
+                    ? dev.android.dynamicisland.island.graphics.BatteryGauge.centreFor(item.batteryMode, ModuleSettings.chargingPercentInRing())
+                    : dev.android.dynamicisland.island.graphics.BatteryGauge.CENTRE_NONE;
+            batteryGauge.draw(c, left + size / 2, midY, size, item.batteryPercent, item.fillAccent(), alpha, centre);
+            return;
+        }
+        if (item.voiceRecording && ModuleSettings.concurrentRecordingInput()) {
+            recordingWaveform.draw(c, item, left, midY, size, size * .85f, alpha);
+            return;
+        }
+        if (ModuleSettings.iMode() && item.voiceRecording) {
+            paints.fill.setColor(Colors.withAlpha(Colors.RECORD_RED, alpha));
+            Glyphs.draw(c, Glyphs.MIC, left + size / 2, midY, size, paints.fill);
+            return;
+        }
+        if (item.pulsingDot || item.icon == null) {
+            drawLeading(c, item, left, midY, size, alpha);
+            return;
+        }
+        float top = midY - (size / 2.0f);
+        if (!item.iconIsImage && ModuleSettings.colorIcons() && item.icon instanceof android.graphics.drawable.BitmapDrawable) {
+            // a picture the app gave as a symbol (a team logo): tinting it would leave a flat white shape
+            drawDrawable(c, item.icon, true, 0, left, top, size, alpha, size * 0.26f);
+        } else if (!item.iconIsImage) {
+            drawDrawable(c, item.icon, false, item.kind == IslandItem.Kind.CALL || (ModuleSettings.iMode() && item.eventLayout != IslandItem.EventLayout.DEFAULT) ? item.accent : -1, left, top, size, alpha, 0.0f);
+        } else if (!item.isMedia) {
+            if (ModuleSettings.colorIcons()) {
+                drawDrawable(c, item.icon, true, 0, left, top, size, alpha, size * 0.26f);
+            } else {
+                item.icon.setColorFilter(GRAYSCALE);
+                drawDrawable(c, item.icon, true, 0, left, top, size, alpha, size * 0.26f);
+                item.icon.setColorFilter(null);
+            }
+        } else if (item.cardImage != null) {
+            // same flipping album art as the card, so the pill animates on track changes
+            mediaFx.obtain(item).drawArt(c, left, top, size, alpha, size * 0.26f, IslandView.now());
+        } else {
+            drawLeading(c, item, left, midY, size, alpha);
+        }
+    }
+
+    void drawLeading(Canvas c, IslandItem item, float left, float midY, float size, float alpha) {
+        Paint fill = paints.fill;
+        if (item.pulsingDot) {
+            float phase = (SystemClock.uptimeMillis() % 1100) / 1100.0f;
+            float breathe = (((((float) Math.cos(phase * 3.141592653589793d * 2.0d)) * 0.5f) + 0.5f) * 0.45f) + 0.55f;
+            fill.setColor(Colors.withAlpha(Colors.DESTRUCTIVE_RED, alpha * breathe));
+            c.drawCircle((size / 2.0f) + left, midY, 0.32f * size, fill);
+        } else if (item.icon == null) {
+            fill.setColor(Colors.withAlpha(item.accent, alpha));
+            c.drawCircle((size / 2.0f) + left, midY, 0.3f * size, fill);
+        } else {
+            drawDrawable(c, item.icon, item.iconIsImage, item.accent, left, midY - (size / 2.0f), size, alpha, size * 0.26f);
+        }
+    }
+
+    /** Draws in a square slot: artwork is centre-cropped; tinted icons fit inside without stretching. */
+    void drawDrawable(Canvas c, Drawable d, boolean image, int tint, float left, float top, float size, float alpha, float corner) {
+        int l = Math.round(left);
+        int t = Math.round(top);
+        int sz = Math.round(size);
+        // VectorDrawable records its shared renderer into a hardware display list. Mutating its
+        // alpha for a second representation can also fade the first one (e.g. pill and bubble).
+        // Keep the drawable opaque and composite each occurrence's opacity on the canvas instead.
+        d.setAlpha(255);
+        int opacity = alpha < .999f ? c.saveLayerAlpha(l, t, l + sz, t + sz,
+                Math.round(255.0f * clamp01(alpha))) : c.save();
+        try {
+            if (!image) {
+                fitInside(d, l, t, sz);
+                d.setTint(tint);
+                d.draw(c);
+                return;
+            }
+            int save = c.save();
+            scratch.set(l, t, l + sz, t + sz);
+            imageClip.rewind();
+            imageClip.addRoundRect(scratch, corner, corner, Path.Direction.CW);
+            c.clipPath(imageClip);
+            fillSlot(d, l, t, sz);
+            d.setTintList(null);
+            d.draw(c);
+            c.restoreToCount(save);
+        } finally { c.restoreToCount(opacity); }
+    }
+
+    /** Fits a symbol inside its slot, preserving its intrinsic aspect ratio and centring both axes. */
+    private static void fitInside(Drawable d, int l, int t, int sz) {
+        int iw = d.getIntrinsicWidth();
+        int ih = d.getIntrinsicHeight();
+        if (sz <= 0 || iw <= 0 || ih <= 0 || iw == ih) {
+            d.setBounds(l, t, l + sz, t + sz);
+            return;
+        }
+        float scale = Math.min(sz / (float) iw, sz / (float) ih);
+        int width = Math.max(1, Math.round(iw * scale));
+        int height = Math.max(1, Math.round(ih * scale));
+        int left = l + ((sz - width) / 2);
+        int top = t + ((sz - height) / 2);
+        d.setBounds(left, top, left + width, top + height);
+    }
+
+    /**
+     * Sets bounds that fit {@code d} into the square {@code sz} at ({@code l}, {@code t}) like ImageView's
+     * CENTER_CROP, so non 1:1 artwork keeps its aspect ratio (the caller clips the overflow).
+     */
+    private static void fillSlot(Drawable d, int l, int t, int sz) {
+        int iw = d.getIntrinsicWidth();
+        int ih = d.getIntrinsicHeight();
+        if (iw <= 0 || ih <= 0 || iw == ih) {
+            d.setBounds(l, t, l + sz, t + sz);
+            return;
+        }
+        float scale = Math.max(sz / (float) iw, sz / (float) ih);
+        int dw = Math.round(iw * scale);
+        int dh = Math.round(ih * scale);
+        int dl = l + ((sz - dw) / 2);
+        int dt = t + ((sz - dh) / 2);
+        d.setBounds(dl, dt, dl + dw, dt + dh);
+    }
+
+    float trailingWidth(IslandItem item, String text) {
+        switch (item.trailing) {
+            case TEXT:
+            case CHRONOMETER:
+                return text == null ? 0.0f : DigitClock.width(paints.trail, text);
+            case PROGRESS_RING:
+                return m.ringSize;
+            case WAVEFORM:
+                return waveform.width();
+            case ICON:
+                return item.trailingIcon == null ? 0.0f : trailingIconSize();
+            default:
+                return 0.0f;
+        }
+    }
+
+    /** The clock's key for the item's compact text; built once per item, not once per frame. */
+    private String compactKey(IslandItem item) {
+        if (compactKeyItem != item) {
+            compactKeyItem = item;
+            compactKey = item.key + "#compact";
+        }
+        return compactKey;
+    }
+
+    void drawTrailing(Canvas c, IslandItem item, String text, float right, float midY, float w, float alpha) {
+        if (turn != 0) {
+            // the slot along the turned pill is w long; the element stands upright in its middle, as wide as it is,
+            // shrunk to fit across the pill
+            float natural = trailingWidth(item, text);
+            if (natural <= 0.0f) return;
+            float scale = Math.min(1.0f, turnedRoom() / natural);
+            float cx = right - (w / 2.0f);
+            int save = c.save();
+            c.rotate(turn, cx, midY);
+            c.scale(scale, scale, cx, midY);
+            try {
+                drawTrailingUpright(c, item, text, cx + (natural / 2.0f), midY, natural, alpha);
+            } finally {
+                c.restoreToCount(save);
+            }
+            return;
+        }
+        drawTrailingUpright(c, item, text, right, midY, w, alpha);
+    }
+
+    private void drawTrailingUpright(Canvas c, IslandItem item, String text, float right, float midY, float w, float alpha) {
+        switch (item.trailing) {
+            case TEXT:
+            case CHRONOMETER:
+                if (text != null) {
+                    Paint.FontMetrics fm = trailMetrics;
+                    paints.trail.getFontMetrics(fm);
+                    int color = Colors.WHITE;
+                    if (ModuleSettings.iMode() && item.isTimedClock()) {
+                        color = Colors.CLOCK_AMBER;
+                    } else if (ModuleSettings.iMode() && item.kind == IslandItem.Kind.RECORDING) {
+                        color = Colors.RECORD_RED;
+                    } else if (item.voiceRecording && ModuleSettings.concurrentRecordingInput()) {
+                        color = 0xFFFF5B62;
+                    } else if (item.kind == IslandItem.Kind.CALL) {
+                        color = item.accent;
+                    } else if (ModuleSettings.iMode() && (item.kind == IslandItem.Kind.TIMER
+                            || item.kind == IslandItem.Kind.RECORDING
+                            || item.eventLayout == IslandItem.EventLayout.BATTERY || item.eventLayout == IslandItem.EventLayout.DEVICE && item.batteryPercent >= 0)) {
+                        color = item.eventLayout == IslandItem.EventLayout.DEVICE ? Colors.DEVICE_BATTERY : Colors.readableOnBlack(item.fillAccent());
+                    }
+                    paints.trail.setColor(Colors.withAlpha(color, alpha));
+                    float baseline = midY - ((fm.ascent + fm.descent) / 2.0f);
+                    float natural = DigitClock.width(paints.trail, text);
+                    int save = c.save();
+                    if (DigitClock.isClock(text) && w > 0 && natural > w) c.scale(w / natural, w / natural, right, midY);
+                    clock.draw(c, compactKey(item), text, paints.trail, right - natural, baseline, item.chronoCountDown);
+                    c.restoreToCount(save);
+                }
+                break;
+            case PROGRESS_RING:
+                drawRing(c, right - (m.ringSize / 2.0f), midY, m.ringSize / 2.0f, item.progress, -1, alpha);
+                break;
+            case ICON:
+                if (item.trailingIcon != null) {
+                    float size = Math.min(trailingIconSize(), w > 0 ? w : trailingIconSize());
+                    drawDrawable(c, item.trailingIcon, false, item.accent, right - size, midY - size / 2.0f, size, alpha, 0.0f);
+                }
+                break;
+            case WAVEFORM:
+                if (item.isMedia) {
+                    waveform.draw(c, scratch, right - w, midY, mediaFx.obtain(item), alpha, IslandView.now());
+                } else {
+                    waveform.draw(c, scratch, right - w, midY, item.accent, alpha);
+                }
+                break;
+            default:
+                break;
+        }
+    }
+
+    /** A trailing pictogram is a little larger than the progress ring, so its details read at pill size. */
+    float trailingIconSize() {
+        return m.ringSize * 1.32f;
+    }
+
+    /** A ring that fills clockwise with {@code progress}, or a spinning arc when the progress is negative. */
+    void drawRing(Canvas c, float x, float y, float radius, float progress, int color, float alpha) {
+        float strokeW = m.dp(2.6f);
+        Paint stroke = paints.stroke;
+        stroke.setStrokeWidth(strokeW);
+        float rr = radius - (strokeW / 2.0f);
+        scratch.set(x - rr, y - rr, x + rr, y + rr);
+        stroke.setColor(Colors.withAlpha(Colors.CARD_STROKE, alpha));
+        c.drawArc(scratch, 0.0f, 360.0f, false, stroke);
+        stroke.setColor(Colors.withAlpha(color, alpha));
+        boolean spinning = progress < 0.0f;
+        float sweep = spinning ? 90.0f : clamp01(progress) * 360.0f;
+        float start = spinning ? ((SystemClock.uptimeMillis() % 1200) / 1200.0f) * 360.0f : -90.0f;
+        c.drawArc(scratch, start, Math.max(sweep, 4.0f), false, stroke);
+    }
+
+    /**
+     * Android 16 ProgressStyle bar: coloured segments with small gaps; the part behind the progress
+     * keeps its colour, the rest is faded. Milestone points and the tracker sit on top.
+     */
+    void drawSegmentedBar(Canvas c, IslandItem it, float left, float right, float top, float boxH, float alpha) {
+        Paint fill = paints.fill;
+        float width = right - left;
+        float barH = m.dp(8.0f);
+        float barTop = top + ((boxH - barH) / 2.0f);
+        float midY = barTop + (barH / 2.0f);
+        float progress = clamp01(it.progress);
+        float fillX = left + (width * progress);
+        int n = it.progressSegmentColors.length;
+        float gap = m.dp(2.0f);
+        scratch.set(left, barTop, right, barTop + barH);
+        int save = c.save();
+        barClip.rewind();
+        barClip.addRoundRect(scratch, barH / 2.0f, barH / 2.0f, Path.Direction.CW);
+        c.clipPath(barClip);
+        for (int i = 0; i < n; i++) {
+            float segStart = left + (width * it.progressSegmentStarts[i]) + (i == 0 ? 0.0f : gap / 2.0f);
+            float segEnd = i + 1 < n ? left + (width * it.progressSegmentStarts[i + 1]) - (gap / 2.0f) : right;
+            int color = it.progressSegmentColors[i] | Colors.BLACK;
+            // elapsed part in full colour, remainder faded when the style says so
+            float elapsedEnd = Math.min(segEnd, Math.max(segStart, fillX));
+            if (elapsedEnd > segStart) {
+                fill.setColor(Colors.withAlpha(color, alpha));
+                c.drawRect(segStart, barTop, elapsedEnd, barTop + barH, fill);
+            }
+            if (segEnd > elapsedEnd) {
+                fill.setColor(Colors.withAlpha(color, alpha * (it.progressStyledByProgress ? 0.32f : 1.0f)));
+                c.drawRect(elapsedEnd, barTop, segEnd, barTop + barH, fill);
+            }
+        }
+        c.restoreToCount(save);
+        if (it.progressPointPositions != null) {
+            float pointR = barH * 0.34f;
+            for (int i = 0; i < it.progressPointPositions.length; i++) {
+                float px = left + (width * it.progressPointPositions[i]);
+                int pointColor = it.progressPointColors[i] != 0 ? (it.progressPointColors[i] | Colors.BLACK) : -1;
+                fill.setColor(Colors.withAlpha(Colors.BLACK, alpha * 0.55f));
+                c.drawCircle(px, midY, pointR + m.dp(1.2f), fill);
+                fill.setColor(Colors.withAlpha(pointColor, alpha));
+                c.drawCircle(px, midY, pointR, fill);
+            }
+        }
+        if (it.progressThumb != null) {
+            float thumb = m.dp(20.0f);
+            float tx = Math.max(left, Math.min(right - thumb, fillX - (thumb / 2.0f)));
+            drawDrawable(c, it.progressThumb, true, 0, tx, top + ((boxH - thumb) / 2.0f), thumb, alpha, thumb / 2.0f);
+        } else if (progress > 0.0f && progress < 1.0f) {
+            // no tracker icon: a small dot keeps the current position readable against the faded rest
+            fill.setColor(Colors.withAlpha(Colors.WHITE, alpha));
+            c.drawCircle(fillX, midY, barH * 0.62f, fill);
+        }
+    }
+}
